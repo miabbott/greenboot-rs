@@ -229,7 +229,11 @@ tee -a Containerfile >> /dev/null << EOF
 RUN (dnf install -y 'dnf5-command(copr)' || dnf install -y 'dnf-command(copr)') && \
     dnf copr enable -y packit/fedora-iot-greenboot-rs-${PR_NUMBER} ${COPR_CHROOT} && \
     dnf clean metadata && \
-    (dnf reinstall -y greenboot greenboot-default-health-checks || dnf install -y greenboot greenboot-default-health-checks) && \
+    COPR_REPO_ID=\$(grep -ohP '^\[\K[^]]+' /etc/yum.repos.d/*fedora-iot-greenboot-rs-${PR_NUMBER}*.repo | head -n1) && \
+    if [ -z "\$COPR_REPO_ID" ]; then echo "Could not find enabled Copr repo for PR ${PR_NUMBER}" >&2; exit 1; fi && \
+    GREENBOOT_NEVR=\$(dnf repoquery --disablerepo='*' --enablerepo="\$COPR_REPO_ID" --quiet --qf '%{version}-%{release}' --latest-limit=1 greenboot) && \
+    if [ -z "\$GREENBOOT_NEVR" ]; then echo "Failed to resolve greenboot version-release from Copr repo \$COPR_REPO_ID" >&2; exit 1; fi && \
+    dnf install -y "greenboot-\$GREENBOOT_NEVR" "greenboot-default-health-checks-\$GREENBOOT_NEVR" && \
     systemctl enable greenboot-healthcheck.service
 RUN sed -i "s/GREENBOOT_MAX_BOOT_ATTEMPTS=3/GREENBOOT_MAX_BOOT_ATTEMPTS=5/g" /etc/greenboot/greenboot.conf
 RUN sed -i 's#DISABLED_HEALTHCHECKS=()#DISABLED_HEALTHCHECKS=("01_repository_dns_check.sh" "not_exit.sh")#g' /etc/greenboot/greenboot.conf
