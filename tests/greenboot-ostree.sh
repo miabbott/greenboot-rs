@@ -150,19 +150,29 @@ if [ "$copr_added" = false ]; then
     exit 1
 fi
 
-# Listing greenboot as a blueprint package (version = "*") is not enough to
-# guarantee it comes from Copr: dnf always installs the highest NEVRA across
-# all enabled repos, and Copr snapshot builds conventionally use a Release
-# starting at "0.<timestamp>...", the same convention official pre-GA/rebuilt
-# packages use. Whenever BaseOS/AppStream ships a greenboot release that
-# outranks the current Copr build, dnf silently installs the stock package
-# instead. Pin the exact version-release dnf resolves in the Copr repo so
-# there is only one candidate to resolve to, regardless of what other repos
-# offer. (Verified: neither `composer-cli sources add` nor a blueprint's
-# `[[customizations.repositories]]` priority/install_from affect depsolve at
-# build time -- those only shape the .repo files written into the resulting
-# image for its own future dnf use.)
-greenprint "Looking up exact greenboot NEVR from Copr build"
+# greenboot/greenboot-default-health-checks are already pulled in
+# unconditionally (unversioned) by osbuild-composer's own RHEL/CentOS/Fedora
+# edge-commit image type definition, independent of anything listed in our
+# blueprint. Do NOT also list them as pinned [[packages]] entries here: doing
+# so makes dnf resolve two separate explicit install requests for the same
+# package name -- the distro's implicit unversioned one and our pinned one --
+# and when they disagree (e.g. RHEL 9.8 ships its own official greenboot
+# build) dnf reports a hard "conflicting requests" depsolve error instead of
+# just picking one. (Verified: neither `composer-cli sources add` nor a
+# blueprint's `[[customizations.repositories]]` priority/install_from affect
+# depsolve at build time -- those only shape the .repo files written into the
+# resulting image for its own future dnf use, so they can't be used to force
+# preference either.)
+#
+# Instead, rely on Copr snapshot builds' Release always starting with a
+# numeric timestamp segment (e.g. "0.20260805154827659463.prN..."): per RPM's
+# version-comparison rules a numeric segment always outranks an alphabetic one
+# at the same position, so a Copr build's Release reliably outranks a normal
+# distro Release (e.g. "0.el9_8", "0.fc44") without any pinning. Still look up
+# the exact NEVR so build_image() can verify (and hard-fail on) which
+# greenboot actually got depsolved, rather than silently trusting dnf's
+# choice.
+greenprint "Looking up expected greenboot NEVR from Copr build"
 GREENBOOT_COPR_NEVR=$(sudo dnf repoquery \
     --repofrompath="greenboot-copr-lookup,${COPR_REPO_URL}" \
     --disablerepo='*' --enablerepo=greenboot-copr-lookup \
@@ -172,7 +182,7 @@ if [ -z "$GREENBOOT_COPR_NEVR" ]; then
     echo "Failed to resolve greenboot version-release from Copr repo ${COPR_REPO_URL}"
     exit 1
 fi
-greenprint "Pinning greenboot to Copr build ${GREENBOOT_COPR_NEVR}"
+greenprint "Expecting greenboot to depsolve to Copr build ${GREENBOOT_COPR_NEVR}"
 
 # Start firewalld
 greenprint "Start firewalld"
@@ -285,12 +295,16 @@ build_image() {
     sudo composer-cli blueprints push "$blueprint_file"
     sudo composer-cli blueprints depsolve "$blueprint_name" | tee /tmp/depsolve-output.txt
 
-    # Verify greenboot is being pulled from Copr (should have PR-specific NVR)
+    # Verify greenboot depsolved to the exact Copr build, not some other
+    # repo's version. This is a hard failure, not a warning: if it doesn't
+    # match, the rest of the test would silently run against unpatched code.
     greenprint "🔍 Verifying greenboot source"
-    if grep -i "greenboot" /tmp/depsolve-output.txt; then
-        greenprint "✅ greenboot package found in depsolve output"
+    if grep -qF "greenboot-${GREENBOOT_COPR_NEVR}" /tmp/depsolve-output.txt; then
+        greenprint "✅ greenboot depsolved to expected Copr build ${GREENBOOT_COPR_NEVR}"
     else
-        greenprint "⚠️  greenboot not explicitly in depsolve (may be in base image)"
+        echo "greenboot did not depsolve to expected Copr build ${GREENBOOT_COPR_NEVR}:" >&2
+        grep -i "greenboot" /tmp/depsolve-output.txt >&2 || echo "(greenboot not found in depsolve output at all)" >&2
+        exit 1
     fi
 
     # Get worker unit file so we can watch the journal.
@@ -403,13 +417,11 @@ version = "*"
 name = "sssd"
 version = "*"
 
-[[packages]]
-name = "greenboot"
-version = "${GREENBOOT_COPR_NEVR}"
-
-[[packages]]
-name = "greenboot-default-health-checks"
-version = "${GREENBOOT_COPR_NEVR}"
+# greenboot/greenboot-default-health-checks are intentionally NOT listed here:
+# they're already pulled in unversioned by the distro's edge-commit image
+# type, and adding an explicit pinned entry causes a dnf depsolve conflict on
+# distros (e.g. RHEL 9.8) that ship their own official greenboot build. See
+# the GREENBOOT_COPR_NEVR comment above and the verification in build_image().
 
 [customizations.services]
 enabled = ["greenboot-healthcheck.service", "greenboot-set-rollback-trigger.service", "greenboot-success.target"]
