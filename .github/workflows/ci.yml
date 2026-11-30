@@ -58,7 +58,7 @@ jobs:
     steps:
       - name: Install deps
         run: |
-          dnf install -y make gcc git cargo rust git grub2-efi grub2-efi-modules shim llvm systemd procps-ng
+          dnf install -y make gcc git cargo rust git grub2-efi grub2-efi-modules shim llvm
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
           persist-credentials: false
