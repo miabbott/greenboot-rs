@@ -31,6 +31,8 @@ struct Cli {
 struct GreenbootConfig {
     max_reboot: u16,
     disabled_healthchecks: Vec<String>,
+    /// Per-check timeout in seconds; 0 disables the limit.
+    check_timeout: u64,
 }
 
 impl GreenbootConfig {
@@ -42,6 +44,7 @@ impl GreenbootConfig {
         let mut config = Self {
             max_reboot: 3,                 // Default value
             disabled_healthchecks: vec![], //empty list
+            check_timeout: 0,              // no limit
         };
 
         let contents = match fs::read_to_string(path) {
@@ -70,6 +73,16 @@ impl GreenbootConfig {
                         "GREENBOOT_MAX_BOOT_ATTEMPTS not found in config using default value : 3"
                     );
                     3_u16
+                }
+            };
+
+            config.check_timeout = match parsed_config.get_int("GREENBOOT_CHECK_TIMEOUT") {
+                Ok(timeout) if timeout >= 0 => timeout as u64,
+                _ => {
+                    log::debug!(
+                        "GREENBOOT_CHECK_TIMEOUT not found or invalid in config, no timeout"
+                    );
+                    0
                 }
             };
 
@@ -365,6 +378,8 @@ fn generate_motd_message(base_msg: &str, previous_rollback: bool) -> Result<Stri
 /// this also handles setting the grub variables and system restart
 fn health_check() -> Result<()> {
     let config = GreenbootConfig::get_config();
+    let check_timeout = (config.check_timeout > 0)
+        .then(|| std::time::Duration::from_secs(config.check_timeout));
     log::debug!("{config:?}");
 
     let container_mode = running_in_container();
@@ -439,10 +454,10 @@ fn health_check() -> Result<()> {
         previous_rollback,
     )?)?;
 
-    match run_diagnostics(config.disabled_healthchecks) {
+    match run_diagnostics(config.disabled_healthchecks, check_timeout) {
         Ok(_) => {
             log::info!("greenboot health-check passed.");
-            let errors = run_green();
+            let errors = run_green(check_timeout);
             if !errors.is_empty() {
                 log::error!("There is a problem with green script runner");
                 errors.iter().for_each(|e| log::error!("{e}"));
@@ -479,7 +494,7 @@ fn health_check() -> Result<()> {
                 previous_rollback,
             )?)
             .unwrap_or_else(|e| log::error!("cannot set motd: {e}"));
-            let errors = run_red();
+            let errors = run_red(check_timeout);
             if !errors.is_empty() {
                 log::error!("There is a problem with red script runner");
                 errors.iter().for_each(|e| log::error!("{e}"));
@@ -621,6 +636,18 @@ mod tests {
         let file = NamedTempFile::new().unwrap();
         fs::write(file.path(), contents).unwrap();
         GreenbootConfig::get_config_at(file.path().to_str().unwrap())
+    }
+
+    #[test]
+    fn parses_check_timeout() {
+        let config = read_config("GREENBOOT_CHECK_TIMEOUT=10\n");
+        assert_eq!(config.check_timeout, 10);
+    }
+
+    #[test]
+    fn defaults_check_timeout_to_unlimited() {
+        let config = read_config("GREENBOOT_MAX_BOOT_ATTEMPTS=5\n");
+        assert_eq!(config.check_timeout, 0);
     }
 
     #[test]

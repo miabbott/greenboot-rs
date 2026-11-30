@@ -5,16 +5,30 @@ use glob::glob;
 use std::collections::HashSet;
 use std::error::Error;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long to wait between SIGTERM and SIGKILL when a check times out.
+const TIMEOUT_KILL_GRACE: Duration = Duration::from_secs(2);
+/// How often to poll a running check for completion.
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// dir that greenboot looks for the health check and other scripts
 static GREENBOOT_INSTALL_PATHS: [&str; 2] = ["/usr/lib/greenboot", "/etc/greenboot"];
 
 /// run required.d and wanted.d scripts.
 /// If a required script fails, log the error, and skip remaining checks.
-pub fn run_diagnostics(skipped: Vec<String>) -> Result<Vec<String>> {
+///
+/// `timeout` is the per-script maximum run time; `None` disables the limit.
+pub fn run_diagnostics(
+    skipped: Vec<String>,
+    timeout: Option<Duration>,
+) -> Result<Vec<String>> {
     let mut path_exists = false;
     let mut all_skipped = HashSet::new();
 
@@ -29,7 +43,7 @@ pub fn run_diagnostics(skipped: Vec<String>) -> Result<Vec<String>> {
             continue;
         }
         path_exists = true;
-        let result = run_scripts("required", &greenboot_required_path, Some(&skipped));
+        let result = run_scripts("required", &greenboot_required_path, Some(&skipped), timeout);
         all_skipped.extend(result.skipped);
 
         if !result.errors.is_empty() {
@@ -46,7 +60,7 @@ pub fn run_diagnostics(skipped: Vec<String>) -> Result<Vec<String>> {
     // Run wanted checks
     for path in GREENBOOT_INSTALL_PATHS {
         let greenboot_wanted_path = format!("{path}/check/wanted.d/");
-        let result = run_scripts("wanted", &greenboot_wanted_path, Some(&skipped));
+        let result = run_scripts("wanted", &greenboot_wanted_path, Some(&skipped), timeout);
         all_skipped.extend(result.skipped);
 
         if !result.errors.is_empty() {
@@ -71,12 +85,12 @@ pub fn run_diagnostics(skipped: Vec<String>) -> Result<Vec<String>> {
 }
 
 // runs all the scripts in red.d when health-check fails
-pub fn run_red() -> Vec<Box<dyn Error>> {
+pub fn run_red(timeout: Option<Duration>) -> Vec<Box<dyn Error>> {
     let mut errors = Vec::new();
 
     for path in GREENBOOT_INSTALL_PATHS {
         let red_path = format!("{path}/red.d/");
-        let result = run_scripts("red", &red_path, None); // Pass None for disabled scripts
+        let result = run_scripts("red", &red_path, None, timeout); // Pass None for disabled scripts
         errors.extend(result.errors);
     }
 
@@ -84,12 +98,12 @@ pub fn run_red() -> Vec<Box<dyn Error>> {
 }
 
 /// runs all the scripts green.d when health-check passes
-pub fn run_green() -> Vec<Box<dyn Error>> {
+pub fn run_green(timeout: Option<Duration>) -> Vec<Box<dyn Error>> {
     let mut errors = Vec::new();
 
     for path in GREENBOOT_INSTALL_PATHS {
         let green_path = format!("{path}/green.d/");
-        let result = run_scripts("green", &green_path, None); // Pass None for disabled scripts
+        let result = run_scripts("green", &green_path, None, timeout); // Pass None for disabled scripts
         errors.extend(result.errors);
     }
 
@@ -101,7 +115,12 @@ struct ScriptRunResult {
     skipped: Vec<String>,
 }
 
-fn run_scripts(name: &str, path: &str, disabled_scripts: Option<&[String]>) -> ScriptRunResult {
+fn run_scripts(
+    name: &str,
+    path: &str,
+    disabled_scripts: Option<&[String]>,
+    timeout: Option<Duration>,
+) -> ScriptRunResult {
     let mut result = ScriptRunResult {
         errors: Vec::new(),
         skipped: Vec::new(),
@@ -149,17 +168,21 @@ fn run_scripts(name: &str, path: &str, disabled_scripts: Option<&[String]>) -> S
         log::info!("running {} check {}", name, entry.to_string_lossy());
 
         // Sort between scripts and binaries since they require different commands to execute properly.
-        let output = if entry.extension().and_then(|ext| ext.to_str()) == Some("sh") {
-            Command::new("bash").arg("-C").arg(&entry).output()
+        let mut command = if entry.extension().and_then(|ext| ext.to_str()) == Some("sh") {
+            let mut c = Command::new("bash");
+            c.arg("-C").arg(&entry);
+            c
         } else {
-            Command::new(&entry).output()
+            Command::new(&entry)
         };
 
-        match output {
-            Ok(o) if o.status.success() => {
+        let (status, stdout, stderr) = run_command_with_timeout(&mut command, timeout);
+
+        match status {
+            Some(s) if s.success() => {
                 log::info!("{} script {} success!", name, entry.to_string_lossy());
-                let stdout = String::from_utf8_lossy(&o.stdout);
-                let stderr = String::from_utf8_lossy(&o.stderr);
+                let stdout = String::from_utf8_lossy(&stdout);
+                let stderr = String::from_utf8_lossy(&stderr);
                 if !stdout.trim().is_empty() {
                     log::info!("{}", stdout.trim_end());
                 }
@@ -167,13 +190,13 @@ fn run_scripts(name: &str, path: &str, disabled_scripts: Option<&[String]>) -> S
                     log::warn!("{}", stderr.trim_end());
                 }
             }
-            Ok(o) => {
+            Some(_) => {
                 let error_msg = format!(
                     "{} script {} failed!\n{}\n{}",
                     name,
                     entry.to_string_lossy(),
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
+                    String::from_utf8_lossy(&stdout),
+                    String::from_utf8_lossy(&stderr)
                 );
                 result
                     .errors
@@ -182,8 +205,16 @@ fn run_scripts(name: &str, path: &str, disabled_scripts: Option<&[String]>) -> S
                     break;
                 }
             }
-            Err(e) => {
-                result.errors.push(Box::new(e));
+            None => {
+                let error_msg = format!(
+                    "{} script {} timed out after {}s and was killed",
+                    name,
+                    entry.to_string_lossy(),
+                    timeout.map(|t| t.as_secs()).unwrap_or(0),
+                );
+                result
+                    .errors
+                    .push(Box::new(std::io::Error::other(error_msg)));
                 if name == "required" {
                     break;
                 }
@@ -192,6 +223,109 @@ fn run_scripts(name: &str, path: &str, disabled_scripts: Option<&[String]>) -> S
     }
 
     result
+}
+
+/// Run `command` to completion, enforcing an optional timeout.
+///
+/// The child is spawned in its own process group with piped stdout/stderr.
+/// On timeout the whole process group receives SIGTERM, then SIGKILL after
+/// a short grace period (some checks mask or ignore SIGTERM).
+///
+/// Returns `(None, stdout, stderr)` if the command was killed on timeout,
+/// otherwise `(Some(exit_status), stdout, stderr)`.
+fn run_command_with_timeout(
+    command: &mut Command,
+    timeout: Option<Duration>,
+) -> (Option<ExitStatus>, Vec<u8>, Vec<u8>) {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Run the check in its own process group so a timeout can kill the
+    // group, including any grandchildren the script spawns.
+    command.process_group(0);
+
+    let mut child = match command.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                Some(ExitStatus::from_raw(1 << 8)),
+                Vec::new(),
+                format!("failed to spawn: {e}").into_bytes(),
+            )
+        }
+    };
+
+    // Drain stdout/stderr on reader threads so pipes never block the child.
+    let stdout_handle = child.stdout.take();
+    let stderr_handle = child.stderr.take();
+    let stdout_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_handle {
+            pipe.read_to_end(&mut buf).ok();
+        }
+        buf
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_handle {
+            pipe.read_to_end(&mut buf).ok();
+        }
+        buf
+    });
+
+    let deadline = timeout.map(|t| Instant::now() + t);
+    let mut timed_out = false;
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(e) => {
+                log::error!("failed to wait for child process: {e}");
+                break None;
+            }
+        }
+
+        if let Some(deadline) = deadline
+            && Instant::now() >= deadline
+        {
+            timed_out = true;
+            log::warn!("check exceeded timeout, killing process group");
+            // SIGTERM first so well-behaved checks can clean up...
+            kill_process_group(&child, nix::sys::signal::Signal::SIGTERM);
+            let kill_deadline = Instant::now() + TIMEOUT_KILL_GRACE;
+            while matches!(child.try_wait(), Ok(None)) && Instant::now() < kill_deadline {
+                thread::sleep(POLL_INTERVAL);
+            }
+            if matches!(child.try_wait(), Ok(None)) {
+                // ...then SIGKILL, which cannot be caught or ignored.
+                log::warn!("check ignored SIGTERM, sending SIGKILL");
+                kill_process_group(&child, nix::sys::signal::Signal::SIGKILL);
+            }
+            // Reap the child either way.
+            break child.wait().ok();
+        }
+
+        thread::sleep(POLL_INTERVAL);
+    };
+
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+
+    if timed_out {
+        (None, stdout, stderr)
+    } else {
+        (status, stdout, stderr)
+    }
+}
+
+/// Signal an entire process group led by `child`.
+fn kill_process_group(child: &std::process::Child, signal: nix::sys::signal::Signal) {
+    let pgid = nix::unistd::Pid::from_raw(child.id() as i32);
+    if let Err(e) = nix::sys::signal::killpg(pgid, signal) {
+        // The group may already be gone; only a real failure is worth logging.
+        if e != nix::errno::Errno::ESRCH {
+            log::error!("failed to signal process group {pgid}: {e}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -213,6 +347,47 @@ mod test {
 
     static GREENBOOT_INSTALL_PATHS: [&str; 2] = ["/usr/lib/greenboot", "/etc/greenboot"];
 
+    /// a check that exceeds its timeout is killed and reported as failed
+    #[test]
+    fn test_check_timeout_kills_hanging_script() {
+        init_logger();
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", "echo started; sleep 1000"]);
+        let start = Instant::now();
+        let (status, stdout, _stderr) =
+            run_command_with_timeout(&mut cmd, Some(Duration::from_secs(1)));
+        assert!(status.is_none(), "timed-out check must report no exit status");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed-out check must not block until the script exits"
+        );
+        assert!(String::from_utf8_lossy(&stdout).contains("started"));
+    }
+
+    /// a check that finishes before the timeout completes normally
+    #[test]
+    fn test_check_timeout_allows_fast_script() {
+        init_logger();
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", "echo done"]);
+        let (status, stdout, _stderr) =
+            run_command_with_timeout(&mut cmd, Some(Duration::from_secs(30)));
+        let status = status.expect("fast check must complete");
+        assert!(status.success());
+        assert!(String::from_utf8_lossy(&stdout).contains("done"));
+    }
+
+    /// no timeout keeps the previous blocking-until-exit behavior
+    #[test]
+    fn test_check_no_timeout_waits_for_exit() {
+        init_logger();
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", "sleep 1; exit 3"]);
+        let (status, _stdout, _stderr) = run_command_with_timeout(&mut cmd, None);
+        let status = status.expect("check must complete");
+        assert_eq!(status.code(), Some(3));
+    }
+
     /// validate when the required folder is not found
     #[test]
     fn test_missing_required_folder() {
@@ -222,7 +397,7 @@ mod test {
                 fs::remove_dir_all(&required_path).unwrap();
             }
             assert_eq!(
-                run_diagnostics(vec![]).unwrap_err().to_string(),
+                run_diagnostics(vec![], None).unwrap_err().to_string(),
                 String::from("cannot find any required.d folder")
             );
         }
@@ -233,7 +408,7 @@ mod test {
         setup_folder_structure(true)
             .context("Test setup failed")
             .unwrap();
-        let state = run_diagnostics(vec![]);
+        let state = run_diagnostics(vec![], None);
         assert!(state.is_ok());
         tear_down().context("Test teardown failed").unwrap();
     }
@@ -266,7 +441,7 @@ mod test {
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
 
-            let result = run_diagnostics(vec![]);
+            let result = run_diagnostics(vec![], None);
             log::debug!("Diagnostics result: {result:?}");
 
             assert!(result.is_err());
@@ -306,7 +481,7 @@ mod test {
             .unwrap();
 
         // Try to run a script that doesn't exist
-        let state = run_diagnostics(vec![nonexistent_script_name.clone()]);
+        let state = run_diagnostics(vec![nonexistent_script_name.clone()], None);
         assert!(
             state.unwrap().contains(&nonexistent_script_name),
             "non existent script names did not match"
@@ -331,10 +506,13 @@ mod test {
 
         // Skip the disabled script in required.d ,since there are two
         // failing- scripts passing them both so that this test passes.
-        let state = run_diagnostics(vec![
-            "01_failing_script.sh".to_string(),
-            "02_failing_script.sh".to_string(),
-        ]);
+        let state = run_diagnostics(
+            vec![
+                "01_failing_script.sh".to_string(),
+                "02_failing_script.sh".to_string(),
+            ],
+            None,
+        );
         assert!(
             state.is_ok(),
             "Should pass when skipping disabled required script"
@@ -361,10 +539,13 @@ mod test {
 
         // Skip the disabled script in required.d ,since there are two
         // failing- scripts passing them both so that this test passes.
-        let state = run_diagnostics(vec![
-            "01_failing_binary".to_string(),
-            "02_failing_binary".to_string(),
-        ]);
+        let state = run_diagnostics(
+            vec![
+                "01_failing_binary".to_string(),
+                "02_failing_binary".to_string(),
+            ],
+            None,
+        );
         assert!(
             state.is_ok(),
             "Should pass when skipping disabled required binary"
