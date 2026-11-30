@@ -268,6 +268,7 @@ greenprint "Copying test assets"
     cp "testing_assets/passing_binary.${ARCH}" tests/passing_binary
     cp testing_assets/failing_script.sh tests/
     cp "testing_assets/failing_binary.${ARCH}" tests/failing_binary
+    cp testing_assets/hanging_timeout_script.sh tests/
 )
 
 ###########################################################
@@ -601,6 +602,74 @@ json.dump({
 }, sys.stdout)
 EOF
 ansible-playbook -v -i ${TEMPDIR}/inventory -e @"${TEMPDIR}/extra_vars.json" greenboot-bootc.yaml || RESULTS=0
+
+# Test result checking
+check_result
+
+###########################################################
+##
+## Upgrade with a hanging health check (issue #83)
+##
+## The check ignores SIGTERM and never exits on its own. With
+## GREENBOOT_CHECK_TIMEOUT set in the upgraded image, greenboot
+## must kill it at the timeout, mark the boot red, exhaust the
+## boot counter and roll back to the previous deployment.
+##
+###########################################################
+greenprint "Building upgrade container with hanging health check"
+tee Containerfile > /dev/null << EOF
+FROM quay.io/${QUAY_USERNAME}/greenboot-bootc:${TEST_UUID}
+RUN echo "GREENBOOT_CHECK_TIMEOUT=5" >> /etc/greenboot/greenboot.conf
+COPY hanging_timeout_script.sh /etc/greenboot/check/required.d/05_hanging_timeout_test.sh
+RUN chmod +x /etc/greenboot/check/required.d/05_hanging_timeout_test.sh
+EOF
+podman build --retry=5 --retry-delay=10s -t quay.io/${QUAY_USERNAME}/greenboot-bootc:${TEST_UUID} -f Containerfile .
+greenprint "Pushing hanging-check upgrade container to quay.io"
+podman push quay.io/${QUAY_USERNAME}/greenboot-bootc:${TEST_UUID}
+
+greenprint "Bootc upgrade to hanging-check image and reboot"
+sudo ssh "${SSH_OPTIONS[@]}" -i "${SSH_KEY}" ${EDGE_USER}@${GUEST_ADDRESS} "echo ${EDGE_USER_PASSWORD} |sudo -S bootc upgrade"
+sudo ssh "${SSH_OPTIONS[@]}" -i "${SSH_KEY}" ${EDGE_USER}@${GUEST_ADDRESS} "echo ${EDGE_USER_PASSWORD} |nohup sudo -S systemctl reboot &>/dev/null & exit"
+
+# Wait vm to finish the fallback
+sleep 300
+
+# Check for ssh ready to go.
+greenprint "🛃 Checking for SSH is ready to go after hanging-check rollback"
+for _ in $(seq 0 30); do
+    RESULTS="$(wait_for_ssh_up $GUEST_ADDRESS)"
+    if [[ $RESULTS == 1 ]]; then
+        echo "SSH is ready now! 🥳"
+        break
+    fi
+    sleep 10
+done
+
+if [[ $RESULTS != 1 ]]; then
+    greenprint "SSH failed after hanging-check rollback — collecting VM diagnostics"
+    sudo virsh domstate "${TEST_UUID}-uefi" || true
+    sudo virsh net-dhcp-leases integration || true
+    greenprint "VM console output (last 100 lines):"
+    sudo tail -100 ${CONSOLE_LOG} 2>/dev/null || true
+fi
+check_result
+
+greenprint "🛃 Asserting the hanging check was killed at the timeout"
+HEALTHCHECK_LOG=$(sudo ssh "${SSH_OPTIONS[@]}" -i "${SSH_KEY}" ${EDGE_USER}@${GUEST_ADDRESS} "echo ${EDGE_USER_PASSWORD} |sudo -S journalctl -u greenboot-healthcheck.service --no-pager")
+echo "${HEALTHCHECK_LOG}" | grep -q "05_hanging_timeout_test.sh timed out after 5s and was killed" || RESULTS=0
+# The hanging check must never have been reported as a success.
+echo "${HEALTHCHECK_LOG}" | grep -q "05_hanging_timeout_test.sh success" && RESULTS=0
+
+greenprint "🛃 Asserting the system rolled back and is green again"
+CURRENT_BOOT_LOG=$(sudo ssh "${SSH_OPTIONS[@]}" -i "${SSH_KEY}" ${EDGE_USER}@${GUEST_ADDRESS} "echo ${EDGE_USER_PASSWORD} |sudo -S journalctl -b -0 -u greenboot-healthcheck.service --no-pager")
+echo "${CURRENT_BOOT_LOG}" | grep -q "greenboot health-check passed" || RESULTS=0
+
+greenprint "🛃 Asserting the hanging check and timeout config did not leak past rollback"
+LEAK_CHECK=$(sudo ssh "${SSH_OPTIONS[@]}" -i "${SSH_KEY}" ${EDGE_USER}@${GUEST_ADDRESS} "echo ${EDGE_USER_PASSWORD} |sudo -S bash -c 'ls /etc/greenboot/check/required.d/05_hanging_timeout_test.sh 2>/dev/null; grep GREENBOOT_CHECK_TIMEOUT /etc/greenboot/greenboot.conf 2>/dev/null; true'")
+if [[ -n "${LEAK_CHECK}" ]]; then
+    greenprint "❌ hanging check or timeout config survived rollback: ${LEAK_CHECK}"
+    RESULTS=0
+fi
 
 # Test result checking
 check_result
