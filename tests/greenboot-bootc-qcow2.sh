@@ -51,14 +51,24 @@ CONSOLE_LOG=/tmp/vm-console.log
 COPR_CHROOT=""
 PR_NUM="${PR_NUMBER:-0}"
 
-# RPM acquisition mode:
-#   If DOWNLOAD_NODE and COMPOSE_ID are both set -> download from compose
-#   Otherwise -> install greenboot from Copr (default)
+# RPM acquisition mode (first match wins):
+#   1. GREENBOOT_PACKAGES_URL set, or DOWNLOAD_NODE + COMPOSE_ID (RHEL
+#      composes) -> download greenboot RPMs from that directory URL
+#   2. GREENBOOT_RPMS_DIR set -> copy locally built RPMs (make rpm) from
+#      that path; local runs only, the path must exist on the test machine
+#   3. GREENBOOT_COPR_PROJECT set -> install from that Copr project, e.g.
+#      your own namespace after `copr-cli build` of a locally built SRPM
+#   4. Otherwise -> Packit's per-PR Copr (requires an open PR; default)
 USE_COMPOSE_RPMS=false
-if [[ -n "${DOWNLOAD_NODE:-}" && -n "${COMPOSE_ID:-}" ]]; then
+GREENBOOT_PACKAGES_URL="${GREENBOOT_PACKAGES_URL:-}"
+GREENBOOT_RPMS_DIR="${GREENBOOT_RPMS_DIR:-}"
+GREENBOOT_COPR_PROJECT="${GREENBOOT_COPR_PROJECT:-packit/fedora-iot-greenboot-rs-${PR_NUM}}"
+if [[ -n "${DOWNLOAD_NODE:-}" && -n "${COMPOSE_ID:-}" && -z "${GREENBOOT_PACKAGES_URL}" ]]; then
     USE_COMPOSE_RPMS=true
 fi
-GREENBOOT_PACKAGES_URL=""
+if [[ -n "${GREENBOOT_PACKAGES_URL}" ]]; then
+    USE_COMPOSE_RPMS=true
+fi
 
 case "${ID}-${VERSION_ID}" in
     "fedora-44")
@@ -281,6 +291,10 @@ if [[ "${USE_COMPOSE_RPMS}" == true && -n "${GREENBOOT_PACKAGES_URL}" ]]; then
     # source: tests/common/download-compose-rpms.sh
     source "$(dirname "${BASH_SOURCE[0]}")/common/download-compose-rpms.sh"
     download_compose_rpms "${GREENBOOT_PACKAGES_URL}" "."
+elif [[ -n "${GREENBOOT_RPMS_DIR}" ]]; then
+    greenprint "Copying locally built greenboot RPMs from ${GREENBOOT_RPMS_DIR}"
+    rm -f greenboot-*.rpm
+    cp "${GREENBOOT_RPMS_DIR}"/greenboot-*.rpm .
 fi
 
 ###########################################################
@@ -330,9 +344,9 @@ esac
 # just the just-enabled Copr repo so there is only one candidate regardless
 # of what other repos offer (see commit eb7d75c, which fixed the same class
 # of bug for the ostree/osbuild-composer flow).
-GREENBOOT_COPR_REPO_ID="copr:copr.fedorainfracloud.org:packit:fedora-iot-greenboot-rs-${PR_NUM}"
+GREENBOOT_COPR_REPO_ID="copr:copr.fedorainfracloud.org:$(echo "${GREENBOOT_COPR_PROJECT}" | tr '/' ':')"
 
-if [[ "${USE_COMPOSE_RPMS}" == true && -n "${GREENBOOT_PACKAGES_URL}" ]]; then
+if [[ ( "${USE_COMPOSE_RPMS}" == true && -n "${GREENBOOT_PACKAGES_URL}" ) || -n "${GREENBOOT_RPMS_DIR}" ]]; then
     tee -a Containerfile > /dev/null << EOF
 COPY greenboot-*.rpm /tmp/
 RUN dnf install -y /tmp/greenboot-*.rpm && \
@@ -342,7 +356,7 @@ EOF
 else
     tee -a Containerfile > /dev/null << EOF
 RUN (dnf install -y 'dnf5-command(copr)' || dnf install -y 'dnf-command(copr)') && \
-    dnf copr enable -y packit/fedora-iot-greenboot-rs-${PR_NUM} ${COPR_CHROOT} && \
+    dnf copr enable -y ${GREENBOOT_COPR_PROJECT} ${COPR_CHROOT} && \
     dnf clean metadata && \
     dnf download --disablerepo='*' --enablerepo='${GREENBOOT_COPR_REPO_ID}' --arch "${ARCH}" --destdir /tmp/copr-rpms greenboot greenboot-default-health-checks && \
     dnf install -y /tmp/copr-rpms/*.rpm && \
