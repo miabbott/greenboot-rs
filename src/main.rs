@@ -378,8 +378,8 @@ fn generate_motd_message(base_msg: &str, previous_rollback: bool) -> Result<Stri
 /// this also handles setting the grub variables and system restart
 fn health_check() -> Result<()> {
     let config = GreenbootConfig::get_config();
-    let check_timeout = (config.check_timeout > 0)
-        .then(|| std::time::Duration::from_secs(config.check_timeout));
+    let check_timeout =
+        (config.check_timeout > 0).then(|| std::time::Duration::from_secs(config.check_timeout));
     log::debug!("{config:?}");
 
     let container_mode = running_in_container();

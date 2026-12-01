@@ -25,10 +25,7 @@ static GREENBOOT_INSTALL_PATHS: [&str; 2] = ["/usr/lib/greenboot", "/etc/greenbo
 /// If a required script fails, log the error, and skip remaining checks.
 ///
 /// `timeout` is the per-script maximum run time; `None` disables the limit.
-pub fn run_diagnostics(
-    skipped: Vec<String>,
-    timeout: Option<Duration>,
-) -> Result<Vec<String>> {
+pub fn run_diagnostics(skipped: Vec<String>, timeout: Option<Duration>) -> Result<Vec<String>> {
     let mut path_exists = false;
     let mut all_skipped = HashSet::new();
 
@@ -43,7 +40,12 @@ pub fn run_diagnostics(
             continue;
         }
         path_exists = true;
-        let result = run_scripts("required", &greenboot_required_path, Some(&skipped), timeout);
+        let result = run_scripts(
+            "required",
+            &greenboot_required_path,
+            Some(&skipped),
+            timeout,
+        );
         all_skipped.extend(result.skipped);
 
         if !result.errors.is_empty() {
@@ -249,7 +251,7 @@ fn run_command_with_timeout(
                 Some(ExitStatus::from_raw(1 << 8)),
                 Vec::new(),
                 format!("failed to spawn: {e}").into_bytes(),
-            )
+            );
         }
     };
 
@@ -356,7 +358,10 @@ mod test {
         let start = Instant::now();
         let (status, stdout, _stderr) =
             run_command_with_timeout(&mut cmd, Some(Duration::from_secs(1)));
-        assert!(status.is_none(), "timed-out check must report no exit status");
+        assert!(
+            status.is_none(),
+            "timed-out check must report no exit status"
+        );
         assert!(
             start.elapsed() < Duration::from_secs(10),
             "timed-out check must not block until the script exits"
