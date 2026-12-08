@@ -1,0 +1,58 @@
+---
+# Forensic boot/journal capture for the journald-rollback-detection
+# investigation. Read-only against the guest; prints everything to
+# stdout so it lands in the tmt test output artifacts.
+- name: boot probe - current boot id
+  command: cat /proc/sys/kernel/random/boot_id
+  register: probe_boot_id
+  become: yes
+  changed_when: false
+
+- name: boot probe - list all boots
+  command: journalctl --list-boots --no-pager
+  register: probe_list_boots
+  become: yes
+  changed_when: false
+  failed_when: false
+
+- name: boot probe - previous boot greenboot-healthcheck log
+  shell: journalctl -b -1 -u greenboot-healthcheck.service --no-pager 2>&1 || true
+  register: probe_prev_boot
+  become: yes
+  changed_when: false
+
+- name: boot probe - previous boot greenboot log
+  shell: journalctl -b -1 -u greenboot.service --no-pager 2>&1 || true
+  register: probe_prev_boot_greenboot
+  become: yes
+  changed_when: false
+
+- name: boot probe - grep rollback markers across all boots
+  shell: journalctl -u greenboot-healthcheck.service --no-pager | grep -nE 'Rollback successful|FALLBACK BOOT DETECTED|Boot counter exhausted|disarming GRUB fallback|set-rollback-trigger' || true
+  register: probe_markers
+  become: yes
+  changed_when: false
+
+- name: boot probe - journal storage configuration
+  shell: grep -E '^\s*(Storage|SystemMaxUse|Compress)' /etc/systemd/journald.conf /etc/systemd/journald.conf.d/*.conf 2>/dev/null || echo 'no journald config overrides found'
+  register: probe_journald_conf
+  become: yes
+  changed_when: false
+
+- name: boot probe - installed greenboot rpm(s)
+  command: rpm -q greenboot greenboot-default-health-checks
+  register: probe_rpm
+  become: yes
+  changed_when: false
+  failed_when: false
+
+- name: boot probe - dump captures
+  debug:
+    msg:
+      boot_id: "{{ probe_boot_id.stdout }}"
+      list_boots: "{{ probe_list_boots.stdout_lines }}"
+      prev_boot_healthcheck: "{{ probe_prev_boot.stdout_lines }}"
+      prev_boot_greenboot: "{{ probe_prev_boot_greenboot.stdout_lines }}"
+      rollback_markers: "{{ probe_markers.stdout_lines }}"
+      journald_conf: "{{ probe_journald_conf.stdout_lines }}"
+      rpm: "{{ probe_rpm.stdout_lines }}"

@@ -198,6 +198,9 @@
           debug:
             var: result_diag_list_boots.stdout_lines
 
+        - name: boot probe - capture rollback resume state
+          include_tasks: common/boot-probe.yaml
+
         - name: diagnostic - rpm-ostree status after reboot
           command: rpm-ostree status
           become: yes
@@ -378,6 +381,9 @@
             reboot_timeout: 600
             post_reboot_delay: 30
           become: yes
+
+        - name: boot probe - capture post-finalize boot state
+          include_tasks: common/boot-probe.yaml
       always:
         - set_fact:
             total_counter: "{{ total_counter | int + 1 }}"

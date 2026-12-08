@@ -261,9 +261,17 @@ where
     op_result
 }
 
+/// Read the current boot id from /proc, for diagnostic logging
+fn current_boot_id() -> String {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|e| format!("<unreadable: {e}>"))
+}
+
 /// Check if greenboot-rollback.service successfully ran in the previous boot
 fn check_previous_rollback() -> Result<bool> {
     log::debug!("Checking journalctl for previous rollback attempts...");
+    log::info!("check_previous_rollback: current boot_id={}", current_boot_id());
 
     let output = Command::new("journalctl")
         .arg("-b")
@@ -273,6 +281,12 @@ fn check_previous_rollback() -> Result<bool> {
         .arg("--no-pager")
         .output()
         .context("Failed to execute journalctl command to check rollback status")?;
+
+    log::info!(
+        "check_previous_rollback: journalctl -b -1 exit={} stderr={:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -310,7 +324,12 @@ fn check_previous_rollback() -> Result<bool> {
     // Check for specific success indicators
     let success = journal_output.contains("Rollback successful");
 
-    log::debug!("Rollback detection result: {success}");
+    let sample: String = journal_output.lines().take(12).collect::<Vec<_>>().join("\n");
+    log::info!(
+        "check_previous_rollback: journal_lines={} success={success} first_lines:\n{sample}",
+        journal_output.lines().count()
+    );
+
     Ok(success)
 }
 
@@ -422,6 +441,16 @@ fn health_check() -> Result<()> {
                 BootState::NormalBoot
             }
         });
+        log::info!(
+            "health_check: selected boot state = {}",
+            match &boot_state {
+                BootState::GrubFallback => "GrubFallback",
+                BootState::UnfinalizedUpdate => "UnfinalizedUpdate",
+                BootState::PreviousRollback => "PreviousRollback",
+                BootState::Unknown => "Unknown",
+                BootState::NormalBoot => "NormalBoot",
+            }
+        );
 
         match boot_state {
             BootState::GrubFallback => {
