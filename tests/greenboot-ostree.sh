@@ -1,8 +1,13 @@
 #!/bin/bash
 set -exuo pipefail
 
-# Get OS data.
-source /etc/os-release
+# Get OS data. TARGET_DISTRO (e.g. rhel-9.9) forces the target case when the
+# host's own os-release differs (Fedora toolbox, cross-builds).
+if [[ -n "${TARGET_DISTRO:-}" ]]; then
+    IFS='-' read -r ID VERSION_ID <<< "${TARGET_DISTRO}"
+else
+    source /etc/os-release
+fi
 
 # Dumps details about the instance running the CI job.
 CPUS=$(nproc)
