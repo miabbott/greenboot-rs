@@ -141,15 +141,38 @@ case "${ID}-${VERSION_ID}" in
         OSTREE_REF="rhel/9/${ARCH}/edge"
         OS_VARIANT="rhel9-unknown"
         { set +x; } 2>/dev/null
-        BOOT_LOCATION="http://${DOWNLOAD_NODE}/rhel-9/nightly/RHEL-9/latest-RHEL-9.9.0/compose/BaseOS/${ARCH}/os/"
+        # Nightly default ships in DOWNLOAD_NODE; a full compose base URL
+        # can be supplied at runtime instead (no URL is committed to the repo).
+        BASEOS_URL="${RHEL_9_9_BASEOS_URL:-http://${DOWNLOAD_NODE}/rhel-9/nightly/RHEL-9/latest-RHEL-9.9.0/compose/BaseOS/${ARCH}/os/}"
+        APPSTREAM_URL="${RHEL_9_9_APPSTREAM_URL:-${BASEOS_URL/BaseOS/AppStream}}"
+        RT_URL="${RHEL_9_9_RT_URL:-${BASEOS_URL/BaseOS/RT}}"
+        BOOT_LOCATION="${BASEOS_URL}"
         COPR_REPO_URL="https://download.copr.fedorainfracloud.org/results/packit/fedora-iot-greenboot-rs-${PR_NUMBER}/centos-stream-9-${ARCH}/"
         if [[ "${USE_COMPOSE_RPMS}" == true ]]; then
-            GREENBOOT_PACKAGES_URL="https://${DOWNLOAD_NODE}/rhel-9/composes/RHEL-9/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/"
+            GREENBOOT_PACKAGES_URL="${RHEL_9_9_PACKAGES_URL:-https://${DOWNLOAD_NODE}/rhel-9/composes/RHEL-9/${COMPOSE_ID}/compose/AppStream/${ARCH}/os/Packages/}"
         fi
         GUEST_REPO_ID="rhel-9-9"
-        GUEST_REPO_BASEOS_URL="${BOOT_LOCATION}"
-        GUEST_REPO_APPSTREAM_URL="${BOOT_LOCATION/BaseOS/AppStream}"
-        sed "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-9-9-0.json | sudo tee /etc/osbuild-composer/repositories/rhel-99.json > /dev/null
+        GUEST_REPO_BASEOS_URL="${BASEOS_URL}"
+        GUEST_REPO_APPSTREAM_URL="${APPSTREAM_URL}"
+        if [[ -n "${RHEL_9_9_BASEOS_URL:-}" ]]; then
+            python3 - "${ARCH}" "${BASEOS_URL}" "${APPSTREAM_URL}" "${RT_URL}" <<'EOF'
+import json
+import sys
+arch, baseos, appstream, rt = sys.argv[1:5]
+panel = {"baseos": baseos, "appstream": appstream, "rt": rt}
+with open("files/rhel-9-9-0.json") as f:
+    data = json.load(f)
+for repo in data.get(arch, []):
+    name = repo.get("name")
+    if name in panel:
+        repo["baseurl"] = panel[name]
+with open("files/rhel-9-9-mirror.json", "w") as f:
+    json.dump(data, f, indent=2)
+EOF
+            sudo cp files/rhel-9-9-mirror.json /etc/osbuild-composer/repositories/rhel-99.json
+        else
+            sed "s/REPLACE_ME_HERE/${DOWNLOAD_NODE}/g" files/rhel-9-9-0.json | sudo tee /etc/osbuild-composer/repositories/rhel-99.json > /dev/null
+        fi
         set -x
         ;;
     *)
