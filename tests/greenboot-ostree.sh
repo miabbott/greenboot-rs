@@ -145,9 +145,9 @@ case "${ID}-${VERSION_ID}" in
     "rhel-9.9")
         OSTREE_REF="rhel/9/${ARCH}/edge"
         OS_VARIANT="rhel9-unknown"
-        # Compose a bootable UEFI disk image directly instead of an ostree
-        # commit + anaconda install (see git history for rationale).
-        IMAGE_TYPE=edge-raw-image
+        # Compose a bootable UEFI disk image from the ostree commit instead
+        # of installing via anaconda (see git history for rationale).
+        EDGE_RAW_IMAGE=1
         { set +x; } 2>/dev/null
         # Nightly default ships in DOWNLOAD_NODE; a full compose base URL
         # can be supplied at runtime instead (no URL is committed to the repo).
@@ -594,17 +594,53 @@ if [[ -z "${ARTIFACT_FILE}" ]]; then
 fi
 IMAGE_FILENAME="${ARTIFACT_FILE}"
 
-# Clean compose and blueprints.
+# Clean up osbuild-composer (keep the blueprint for the second compose when
+# building a raw image).
 greenprint "Clean up osbuild-composer"
 sudo composer-cli compose delete "${COMPOSE_ID}" > /dev/null
-sudo composer-cli blueprints delete ostree > /dev/null
+if [[ "${EDGE_RAW_IMAGE:-0}" != "1" ]]; then
+    sudo composer-cli blueprints delete ostree > /dev/null
+fi
 
-if [[ "${IMAGE_TYPE}" == "edge-raw-image" ]]; then
-    # The compose produced a bootable UEFI disk image with the ostree commit
-    # baked in; no kickstart/anaconda install step is needed for this path.
+if [[ "${EDGE_RAW_IMAGE:-0}" == "1" ]]; then
+    # Second compose: build a bootable UEFI disk image from the ostree commit
+    # produced above, served via httpd. No kickstart/anaconda install step.
+    greenprint "Stage ostree commit into webroot"
+    sudo tar -xf "${ARTIFACT_FILE}" -C ${HTTPD_PATH}
+    sudo rm -f "${ARTIFACT_FILE}"
+
+    greenprint "🚀 Starting image compose: edge-raw-image"
+    sudo composer-cli --json compose start-ostree --ref "${OSTREE_REF}" --url "${PROD_REPO_URL}" ostree edge-raw-image | tee "${TEMPDIR}/compose-start-raw.json"
+    RAW_COMPOSE_ID=$(jq -r '.[0].body.build_id' "${TEMPDIR}/compose-start-raw.json")
+    greenprint "⏱ Waiting for image compose to finish: ${RAW_COMPOSE_ID}"
+    while true; do
+        sudo composer-cli --json compose info "${RAW_COMPOSE_ID}" > "${TEMPDIR}/compose-info-raw.json"
+        RAW_COMPOSE_STATUS=$(jq -r '.[].body | (.queue_status // .image_status?.status) | select(. != null)' "${TEMPDIR}/compose-info-raw.json")
+        if [[ $RAW_COMPOSE_STATUS != RUNNING ]] && [[ $RAW_COMPOSE_STATUS != WAITING ]] \
+            && [[ $RAW_COMPOSE_STATUS != building ]] && [[ $RAW_COMPOSE_STATUS != pending ]]; then
+            break
+        fi
+        sleep 5
+    done
+    get_compose_log "${RAW_COMPOSE_ID}" || true
+    if [[ $RAW_COMPOSE_STATUS != FINISHED ]] && [[ $RAW_COMPOSE_STATUS != success ]]; then
+        echo "Something went wrong with the image compose. 😢"
+        exit 1
+    fi
+
+    greenprint "📥 Downloading the edge raw image"
+    sudo composer-cli compose image "${RAW_COMPOSE_ID}" > /dev/null
+    RAW_IMAGE_FILE=$(sudo bash -c "ls ${RAW_COMPOSE_ID}-* 2>/dev/null | head -1")
+    if [[ -z "${RAW_IMAGE_FILE}" ]]; then
+        greenprint "❌ Image compose produced no downloadable artifact"
+        exit 1
+    fi
+    sudo composer-cli compose delete "${RAW_COMPOSE_ID}" > /dev/null
+    sudo composer-cli blueprints delete ostree > /dev/null 2>&1 || true
+
     greenprint "Stage edge raw image"
     LIBVIRT_IMAGE_PATH=/var/lib/libvirt/images/${IMAGE_KEY}.raw
-    sudo mv "${ARTIFACT_FILE}" "${LIBVIRT_IMAGE_PATH}"
+    sudo mv "${RAW_IMAGE_FILE}" "${LIBVIRT_IMAGE_PATH}"
     sudo restorecon -Rv /var/lib/libvirt/images/
 
     greenprint "🥾 Boot edge raw image"
