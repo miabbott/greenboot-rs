@@ -608,7 +608,7 @@ sudo tee "$KS_FILE" > /dev/null << STOPHERE
 text
 rootpw --lock --iscrypted locked
 user --name=${SSH_USER} --groups=wheel --iscrypted --password=\$6\$GRmb7S0p8vsYmXzH\$o0E020S.9JQGaHkszoog4ha4AQVs3sk8q0DvLjSMxoxHBKnB2FBXGQ/OkwZQfW/76ktHd0NX5nls2LPxPuUdl.
-network --bootproto=static --ip=192.168.100.50 --netmask=255.255.255.0 --gateway=192.168.100.1 --nameserver=192.168.100.1 --device=link --activate --onboot=on
+network --bootproto=dhcp --device=enp1s0 --activate --onboot=on
 zerombr
 clearpart --all --initlabel --disklabel=gpt
 autopart --nohome --noswap --type=plain
