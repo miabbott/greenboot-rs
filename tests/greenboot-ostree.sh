@@ -581,6 +581,20 @@ EOF
     set -x
 fi
 
+# For the raw image path there is no kickstart %post to inject a sudoers
+# fragment, so bake it into the ostree commit itself.
+if [[ "${EDGE_RAW_IMAGE:-0}" == "1" ]]; then
+    tee -a "$BLUEPRINT_FILE" > /dev/null << EOF
+
+[[customizations.files]]
+path = "/etc/sudoers.d/admin"
+mode = 288
+user = "root"
+group = "root"
+contents = "admin ALL=(ALL) NOPASSWD: ALL\n"
+EOF
+fi
+
 # Build installation image.
 build_image "$BLUEPRINT_FILE" ostree
 
