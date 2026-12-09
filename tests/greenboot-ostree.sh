@@ -609,8 +609,19 @@ if [[ "${EDGE_RAW_IMAGE:-0}" == "1" ]]; then
     sudo tar -xf "${ARTIFACT_FILE}" -C ${HTTPD_PATH}
     sudo rm -f "${ARTIFACT_FILE}"
 
+    # edge-raw-image rejects blueprints with packages (they bake into the
+    # commit already), so use a minimal empty blueprint for the image compose.
+    tee "${TEMPDIR}/raw-blueprint.toml" > /dev/null << EOF
+name = "rawimage"
+description = "Empty blueprint for the edge raw image compose"
+version = "0.0.0"
+modules = []
+groups = []
+EOF
+    sudo composer-cli blueprints push "${TEMPDIR}/raw-blueprint.toml"
+
     greenprint "🚀 Starting image compose: edge-raw-image"
-    sudo composer-cli --json compose start-ostree --ref "${OSTREE_REF}" --url "${PROD_REPO_URL}" ostree edge-raw-image | tee "${TEMPDIR}/compose-start-raw.json"
+    sudo composer-cli --json compose start-ostree --ref "${OSTREE_REF}" --url "${PROD_REPO_URL}" rawimage edge-raw-image | tee "${TEMPDIR}/compose-start-raw.json"
     RAW_COMPOSE_ID=$(jq -r '.[0].body.build_id' "${TEMPDIR}/compose-start-raw.json")
     greenprint "⏱ Waiting for image compose to finish: ${RAW_COMPOSE_ID}"
     while true; do
@@ -636,7 +647,7 @@ if [[ "${EDGE_RAW_IMAGE:-0}" == "1" ]]; then
         exit 1
     fi
     sudo composer-cli compose delete "${RAW_COMPOSE_ID}" > /dev/null
-    sudo composer-cli blueprints delete ostree > /dev/null 2>&1 || true
+    sudo composer-cli blueprints delete rawimage ostree > /dev/null 2>&1 || true
 
     greenprint "Stage edge raw image"
     LIBVIRT_IMAGE_PATH=/var/lib/libvirt/images/${IMAGE_KEY}.raw
