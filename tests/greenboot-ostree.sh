@@ -271,6 +271,28 @@ EOF
     fi
 fi
 
+# Ensure the nopasswd-sudoers RPM is available as a composer source for the
+# raw image path (no kickstart in this flow, so the rule must ship in the commit).
+if [[ "${EDGE_RAW_IMAGE:-0}" == "1" ]]; then
+    greenprint "Ensuring nopasswd-sudoers RPM source"
+    sudo dnf install -y rpm-build createrepo_c
+    sudo mkdir -p /var/www/html/nopasswd /root/nopasswd-sudoers/SPECS
+    sudo cp files/nopasswd-sudoers.spec /root/nopasswd-sudoers/SPECS/
+    sudo rpmbuild -bb /root/nopasswd-sudoers/SPECS/nopasswd-sudoers.spec
+    sudo bash -c 'cp /root/rpmbuild/RPMS/noarch/nopasswd-sudoers-*.noarch.rpm /var/www/html/nopasswd/ && createrepo_c /var/www/html/nopasswd >/dev/null && restorecon -Rv /var/www/html/nopasswd >/dev/null'
+    if ! sudo composer-cli sources list | grep -q nopasswd-sudoers; then
+        sudo tee /tmp/nopasswd-sudoers.toml > /dev/null << EOF
+id = "nopasswd-sudoers"
+name = "Local nopasswd-sudoers RPMs"
+type = "yum-baseurl"
+url = "http://127.0.0.1/nopasswd/"
+check_gpg = false
+check_ssl = false
+EOF
+        sudo composer-cli sources add /tmp/nopasswd-sudoers.toml
+    fi
+fi
+
 # greenboot is a default package for CS9/RHEL9 edge-commit and blueprints
 # can't exclude it, so pinning an exact NEVR conflicts with the default.
 # Leave it unpinned and let dnf pick the highest EVR -- Copr's timestamped
@@ -582,16 +604,13 @@ EOF
 fi
 
 # For the raw image path there is no kickstart %post to inject a sudoers
-# fragment, so bake it into the ostree commit itself.
+# fragment, so install a tiny local RPM that ships one.
 if [[ "${EDGE_RAW_IMAGE:-0}" == "1" ]]; then
     tee -a "$BLUEPRINT_FILE" > /dev/null << EOF
 
-[[customizations.files]]
-path = "/etc/sudoers.d/admin"
-mode = 288
-user = "root"
-group = "root"
-contents = "admin ALL=(ALL) NOPASSWD: ALL\n"
+[[packages]]
+name = "nopasswd-sudoers"
+version = "*"
 EOF
 fi
 
