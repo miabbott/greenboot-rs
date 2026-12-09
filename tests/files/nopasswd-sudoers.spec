@@ -7,8 +7,8 @@ BuildArch: noarch
 
 %description
 Read-only sudoers drop-in granting the admin account passwordless sudo.
-Used by the greenboot-rs rhel-9.9 ostree test, where there is no kickstart
-%post to inject the rule.
+Used by the greenboot-rs rhel-9.9 ostree test, where no kickstart
+post-install fragment ever runs, so the rule ships in the commit.
 
 %install
 mkdir -p %{buildroot}/etc/sudoers.d
