@@ -285,7 +285,7 @@ if [[ "${EDGE_RAW_IMAGE:-0}" == "1" ]]; then
     # pipeline installs stock 0.16.4), but local 127.0.0.1 repos install fine.
     greenprint "Mirroring PR greenboot RPMs into a local repo"
     sudo mkdir -p /var/www/html/greenboot-pr242
-    sudo dnf download --repofrompath=copr,${GREENBOOT_SOURCE_READY_URL} --repoid=copr greenboot greenboot-default-health-checks --downloaddir=/var/www/html/greenboot-pr242
+    sudo dnf download --repofrompath=copr,${COPR_REPO_URL} --repoid=copr greenboot greenboot-default-health-checks --downloaddir=/var/www/html/greenboot-pr242
     sudo createrepo_c /var/www/html/greenboot-pr242
     sudo restorecon -Rv /var/www/html/greenboot-pr242 >/dev/null
     if ! sudo composer-cli sources list | grep -q greenboot-pr242; then
