@@ -238,6 +238,39 @@
             failed_counter: "{{ failed_counter | int + 1 }}"
       when: result_rollback is defined and result_rollback is succeeded
 
+    # case: journal visibility diagnostics (CI failure investigation; harmless)
+    - name: diagnostic - journal directory listing
+      command: ls -laR /var/log/journal
+      become: yes
+      register: result_diag_journal_dir
+      ignore_errors: yes
+    - name: diagnostic - dump journal directory
+      debug:
+        var: result_diag_journal_dir.stdout_lines
+    - name: diagnostic - list boots
+      command: journalctl --list-boots --no-pager
+      become: yes
+      register: result_diag_boots
+    - name: diagnostic - dump boot list
+      debug:
+        var: result_diag_boots.stdout_lines
+    - name: diagnostic - previous boot availability check
+      command: journalctl -b -1 -u greenboot-healthcheck.service --no-pager
+      become: yes
+      register: result_diag_prev_boot
+      ignore_errors: yes
+    - name: diagnostic - show previous boot check result
+      debug:
+        msg: "rc={{ result_diag_prev_boot.rc }} stderr={{ (result_diag_prev_boot.stderr | default('')) | truncate(300) }} stdout_lines={{ (result_diag_prev_boot.stdout_lines | default([])) | length }}"
+    - name: diagnostic - machine-id and boot_id
+      command: cat /etc/machine-id /proc/sys/kernel/random/boot_id
+      become: yes
+      register: result_diag_ids
+      ignore_errors: yes
+    - name: diagnostic - dump machine-id and boot_id
+      debug:
+        var: result_diag_ids.stdout_lines
+
     # case: check fallback log
     - name: fallback log should be found here
       block:
@@ -459,6 +492,14 @@
         - name: stage nano so set-rollback-trigger fires on next shutdown
           command: rpm-ostree install nano
           become: yes
+
+        # fault injection: wipe the persistent journal so the post-fallback
+        # verification boot behaves like a fresh CI VM (no previous-boot
+        # journal visible to greenboot)
+        - name: diagnostic - wipe persistent journal to force CI-like failure
+          command: rm -rf /var/log/journal
+          become: yes
+          when: lookup('env', 'WIPE_JOURNAL_BEFORE_VERIFY') == '1'
 
         - name: identify the higher-version BLS entry (GRUB boots this first)
           shell: |
