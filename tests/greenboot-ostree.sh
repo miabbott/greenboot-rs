@@ -280,6 +280,26 @@ if [[ "${EDGE_RAW_IMAGE:-0}" == "1" ]]; then
     sudo cp files/nopasswd-sudoers.spec /root/nopasswd-sudoers/SPECS/
     sudo rpmbuild -bb /root/nopasswd-sudoers/SPECS/nopasswd-sudoers.spec
     sudo bash -c 'cp /root/rpmbuild/RPMS/noarch/nopasswd-sudoers-*.noarch.rpm /var/www/html/nopasswd/ && createrepo_c /var/www/html/nopasswd >/dev/null && restorecon -Rv /var/www/html/nopasswd >/dev/null'
+    # Mirror the PR greenboot RPMs locally: weldr's compose-time resolution
+    # silently ignores the remote Copr source (verified: depsolve sees PR242,
+    # pipeline installs stock 0.16.4), but local 127.0.0.1 repos install fine.
+    greenprint "Mirroring PR greenboot RPMs into a local repo"
+    sudo mkdir -p /var/www/html/greenboot-pr242
+    sudo dnf download --repofrompath=copr,${GREENBOOT_SOURCE_READY_URL} --repoid=copr greenboot greenboot-default-health-checks --downloaddir=/var/www/html/greenboot-pr242
+    sudo createrepo_c /var/www/html/greenboot-pr242
+    sudo restorecon -Rv /var/www/html/greenboot-pr242 >/dev/null
+    if ! sudo composer-cli sources list | grep -q greenboot-pr242; then
+        sudo tee /tmp/greenboot-pr242.toml > /dev/null << EOF
+id = "greenboot-pr242"
+name = "Local PR greenboot RPMs"
+type = "yum-baseurl"
+url = "http://127.0.0.1/greenboot-pr242/"
+check_gpg = false
+check_ssl = false
+EOF
+        sudo composer-cli sources add /tmp/greenboot-pr242.toml
+    fi
+
     if ! sudo composer-cli sources list | grep -q nopasswd-sudoers; then
         sudo tee /tmp/nopasswd-sudoers.toml > /dev/null << EOF
 id = "nopasswd-sudoers"
