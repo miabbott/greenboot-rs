@@ -646,6 +646,13 @@ EOF
         greenprint "❌ Image compose produced no downloadable artifact"
         exit 1
     fi
+    # The edge raw image artifact is XZ-compressed; decompress it in place.
+    if sudo file "${RAW_IMAGE_FILE}" | grep -q "XZ compressed data"; then
+        greenprint "Decompressing XZ edge raw image"
+        sudo xz -dk "${RAW_IMAGE_FILE}"
+        sudo rm -f "${RAW_IMAGE_FILE}"
+        RAW_IMAGE_FILE="${RAW_IMAGE_FILE%.xz}"
+    fi
     sudo composer-cli compose delete "${RAW_COMPOSE_ID}" > /dev/null
     sudo composer-cli blueprints delete rawimage ostree > /dev/null 2>&1 || true
 
