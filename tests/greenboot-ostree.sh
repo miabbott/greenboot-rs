@@ -641,6 +641,8 @@ if [[ "${EDGE_RAW_IMAGE:-0}" == "1" ]]; then
     greenprint "Stage ostree commit into webroot"
     sudo tar -xf "${ARTIFACT_FILE}" -C ${HTTPD_PATH}
     sudo rm -f "${ARTIFACT_FILE}"
+    greenprint "Published ostree ref: $(sudo ostree --repo=/var/www/html/repo rev-parse refs/heads/rhel/9/x86_64/edge 2>&1 || echo unknown)"
+    greenprint "Repo content head: $(sudo ostree --repo=/var/www/html/repo log --repo=/var/www/html/repo -n1 refs/heads/rhel/9/x86_64/edge --format='%H %s' 2>&1 | head -1 || echo unknown)"
 
     # edge-raw-image rejects blueprints with packages (they bake into the
     # commit already), so use a minimal empty blueprint for the image compose.
